@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0
 """Tests for the temp bucket upload store and day-bucket cleanup."""
 
+import asyncio
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,6 +85,54 @@ async def test_save_local_writes_owner_metadata(monkeypatch: pytest.MonkeyPatch,
     with pytest.raises(InvalidArgumentError, match="size limit"):
         await store.save_upload(_UploadFile([b"x" * 600, b"y" * 600]), "local", ctx)
     assert set(tmp_path.iterdir()) == before_files
+
+
+@pytest.mark.asyncio
+async def test_save_local_cleans_up_at_most_once_per_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    config = SimpleNamespace(
+        storage=SimpleNamespace(get_upload_temp_dir=lambda: tmp_path),
+        temp_upload=SimpleNamespace(ttl_seconds=3600, shared_max_size_bytes=1024),
+    )
+    monkeypatch.setattr(temp_upload_store, "get_openviking_config", lambda: config)
+    now = 1000.0
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: now)
+    monkeypatch.setattr(temp_upload_store, "time", clock)
+
+    async def expired_file_survives_upload() -> bool:
+        expired = tmp_path / "expired.md"
+        expired.touch()
+        old = time.time() - 7200
+        os.utime(expired, (old, old))
+        # Every request builds its own store.
+        store = temp_upload_store.TempUploadStore(config)
+        await store.save_upload(_UploadFile([b"new"]), "local", _ctx())
+        return expired.exists()
+
+    assert not await expired_file_survives_upload()
+    assert await expired_file_survives_upload()
+    now += temp_upload_store._LOCAL_CLEANUP_INTERVAL_SECONDS
+    assert not await expired_file_survives_upload()
+
+    # A shorter lifetime also shortens the interval.
+    config.temp_upload.ttl_seconds = 5
+    now += temp_upload_store._LOCAL_CLEANUP_INTERVAL_SECONDS
+    assert not await expired_file_survives_upload()
+    now += 5
+    assert not await expired_file_survives_upload()
+
+    # Parallel uploads share one cleanup.
+    now += 5
+    cleanups = []
+    cleanup = temp_upload_store.TempUploadStore._cleanup_local_temp_files
+    monkeypatch.setattr(
+        temp_upload_store.TempUploadStore,
+        "_cleanup_local_temp_files",
+        lambda store, temp_dir: cleanups.append(cleanup(store, temp_dir)),
+    )
+    await asyncio.gather(*(expired_file_survives_upload() for _ in range(5)))
+    assert len(cleanups) == 1
 
 
 @pytest.mark.asyncio

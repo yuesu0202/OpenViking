@@ -43,6 +43,10 @@ _ADMIN_FULL_RESTORE_ROOT = "viking://upload/.full-restore"
 _TEMP_TTL_MARKER = ".scan.ovttl"
 _OVPACK_TASK_REFS = ".ovpack-tasks"
 _FULL_RESTORE_PREFIX = "full_restore_"
+_LOCAL_CLEANUP_INTERVAL_SECONDS = 60.0
+# Next cleanup per directory, on the monotonic clock. Module level, because each
+# request builds its own store.
+_next_local_cleanup: dict[Path, float] = {}
 
 logger = logging.getLogger(__name__)
 
@@ -410,7 +414,14 @@ class TempUploadStore:
     async def _save_local(self, upload_file: Any, ctx: RequestContext) -> str:
         config = get_openviking_config()
         temp_dir = config.storage.get_upload_temp_dir()
-        await asyncio.to_thread(self._cleanup_local_temp_files, temp_dir)
+        # The cleanup looks at every kept file, so it must not run for each upload.
+        # Set the next time first, so that parallel uploads do not start one each.
+        now = time.monotonic()
+        if now >= _next_local_cleanup.get(temp_dir, 0.0):
+            _next_local_cleanup[temp_dir] = now + min(
+                _LOCAL_CLEANUP_INTERVAL_SECONDS, self.temp_cfg.ttl_seconds
+            )
+            await asyncio.to_thread(self._cleanup_local_temp_files, temp_dir)
 
         file_ext = Path(upload_file.filename).suffix if upload_file.filename else ".tmp"
         temp_filename = f"upload_{uuid.uuid4().hex}{file_ext}"
