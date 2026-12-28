@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0
 """System endpoints for OpenViking HTTP Server."""
 
+import asyncio
+
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -240,16 +242,31 @@ class ConsistencyRequest(BaseModel):
 
 @router.post("/api/v1/system/wait", tags=["system"])
 async def wait_processed(
+    http_request: Request,
     _request: WaitRequest | None = Body(None),
     ctx: RequestContext = Depends(get_request_context),
 ):
     """Wait for all processing to complete."""
     service = get_service()
-    result = (
-        await service.resources.wait_processed()
-        if ctx.role == Role.ROOT
-        else await service.resources.wait_processed(ctx=ctx)
-    )
+    client_gone = asyncio.Event()
+
+    async def watch_client() -> None:
+        # request.is_disconnected() misses the disconnect behind a
+        # BaseHTTPMiddleware, such as the optional body dump.
+        while (await http_request.receive())["type"] != "http.disconnect":
+            pass
+        client_gone.set()
+
+    watching = asyncio.create_task(watch_client())
+    try:
+        result = (
+            await service.resources.wait_processed(client_gone=client_gone.is_set)
+            if ctx.role == Role.ROOT
+            else await service.resources.wait_processed(ctx=ctx, client_gone=client_gone.is_set)
+        )
+    finally:
+        watching.cancel()
+        await asyncio.gather(watching, return_exceptions=True)
     return Response(status="ok", result=result)
 
 

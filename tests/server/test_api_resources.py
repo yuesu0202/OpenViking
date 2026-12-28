@@ -652,6 +652,69 @@ async def test_wait_processed_separates_account_work_from_runtime(client, app, m
     assert "private storage error" not in failed.text
 
 
+@pytest.mark.parametrize("http_middleware", [False, True])
+@pytest.mark.parametrize("role", [Role.ROOT, Role.USER])
+async def test_wait_processed_ends_when_the_client_is_gone(app, monkeypatch, role, http_middleware):
+    from openviking.server.auth import get_request_context
+    from openviking.storage.queuefs import get_queue_manager
+
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_request_context,
+        lambda: RequestContext(user=UserIdentifier("default", "alice"), role=role),
+    )
+    if http_middleware:
+        # The optional body dump is one. They pass the disconnect on differently.
+        app.middleware("http")(lambda request, call_next: call_next(request))
+    # The work never finishes.
+    monkeypatch.setattr(get_queue_manager(), "is_all_complete", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        "openviking.service.task.tracker.get_task_tracker",
+        lambda: SimpleNamespace(
+            has_work=AsyncMock(return_value=True), get_queue_work_counts=AsyncMock(return_value={})
+        ),
+    )
+    sleep = asyncio.sleep
+    monkeypatch.setattr(
+        "openviking.service.resource.service.asyncio",
+        SimpleNamespace(sleep=lambda _: sleep(0.01)),
+    )
+    gone, received = asyncio.Event(), asyncio.Event()
+
+    async def receive():
+        if not received.is_set():
+            received.set()
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/system/wait",
+        "raw_path": b"/api/v1/system/wait",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    send = AsyncMock()
+    waiting = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait({waiting}, timeout=1)
+        assert received.is_set() and not waiting.done()
+
+        gone.set()
+        await asyncio.wait_for(waiting, 5)
+        assert send.await_args_list[0].args[0]["status"] == 200
+    finally:
+        waiting.cancel()
+
+
 async def test_temp_upload_uses_configured_shared_default(client, app):
     app.state.config.temp_upload.default_mode = "shared"
     content = "# Upload with the configured storage mode"

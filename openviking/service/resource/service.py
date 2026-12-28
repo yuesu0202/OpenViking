@@ -3184,15 +3184,25 @@ class ResourceService:
         self._ensure_initialized()
         return await self._resource_processor.summarize(resource_uris, ctx, **kwargs)
 
-    async def wait_processed(self, ctx: Optional[RequestContext] = None) -> Dict[str, Any]:
+    async def wait_processed(
+        self,
+        ctx: Optional[RequestContext] = None,
+        *,
+        client_gone: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
         """Wait for all queued processing to complete.
 
+        Args:
+            ctx: Wait for the work of this account only. Without it, for all work.
+            client_gone: Tells whether the waiting client is gone. The wait then ends
+                early, because an open request keeps the server from stopping.
+
         Returns:
-            Queue status
+            Queue status. Work may still be open if the client is gone.
         """
         qm = get_queue_manager()
         if ctx is None:
-            status = await qm.wait_complete()
+            status = await qm.wait_complete(client_gone=client_gone)
         else:
             from openviking.service.task.tracker import get_task_tracker
             from openviking_cli.exceptions import UnavailableError
@@ -3201,6 +3211,9 @@ class ResourceService:
             try:
                 while await tracker.has_work(account_id=ctx.account_id, exclude_inline=True):
                     await asyncio.sleep(5)
+                    if client_gone is not None and client_gone():
+                        logger.info("Account wait ended early: the client is gone")
+                        break
                 status = await qm.check_status(account_id=ctx.account_id)
             except Exception as exc:
                 logger.exception("Account wait task-store query failed")

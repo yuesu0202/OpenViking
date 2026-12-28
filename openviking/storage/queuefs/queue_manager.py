@@ -10,7 +10,7 @@ import atexit
 import random
 import threading
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Set, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Set, Union
 
 from openviking.observability.log_safety import safe_path_for_log, short_hash
 from openviking.utils.async_client_cache import LoopScopedAsyncClientCache
@@ -621,8 +621,16 @@ class QueueManager:
         statuses = await self.check_status(queue_name)
         return all(s.is_complete for s in statuses.values())
 
-    async def wait_complete(self) -> Dict[str, QueueStatus]:
-        """Wait for all queues to complete and return their final status."""
+    async def wait_complete(
+        self, *, client_gone: Optional[Callable[[], bool]] = None
+    ) -> Dict[str, QueueStatus]:
+        """Wait for all queues to complete and return their status.
+
+        If the waiting client goes away, return early while work may still be open.
+        """
         while not await self.is_all_complete():
             await asyncio.sleep(0.5)
+            if client_gone is not None and client_gone():
+                logger.info("Queue wait ended early: the client is gone")
+                break
         return await self.check_status()
