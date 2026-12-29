@@ -622,9 +622,6 @@ async def test_wait_processed_separates_account_work_from_runtime(client, app, m
         "openviking.service.task.tracker.get_task_tracker",
         lambda: SimpleNamespace(has_work=has_work),
     )
-    monkeypatch.setattr(
-        "openviking.service.resource.service.asyncio", SimpleNamespace(sleep=AsyncMock())
-    )
 
     runtime = await client.post(path, json={})
     assert runtime.status_code == 200, runtime.text
@@ -636,7 +633,8 @@ async def test_wait_processed_separates_account_work_from_runtime(client, app, m
         get_request_context,
         lambda: RequestContext(user=UserIdentifier("default", "alice"), role=Role.USER),
     )
-    account = await client.post(path, json={})
+    # Work closes after the first check; the caller must hear about it soon.
+    account = await asyncio.wait_for(client.post(path, json={}), 2)
     assert account.status_code == 200, account.text
     assert account.json()["result"]["Semantic"] == {
         "processed": 4,

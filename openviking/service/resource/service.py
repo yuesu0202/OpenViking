@@ -3194,13 +3194,19 @@ class ResourceService:
         if ctx is None:
             status = await qm.wait_complete()
         else:
-            from openviking.service.task.tracker import get_task_tracker
+            from openviking.service.task.tracker import (
+                _WAIT_INITIAL_POLL_INTERVAL,
+                _WAIT_MAX_POLL_INTERVAL,
+                get_task_tracker,
+            )
             from openviking_cli.exceptions import UnavailableError
 
             tracker = get_task_tracker()
+            poll_interval = _WAIT_INITIAL_POLL_INTERVAL
             try:
                 while await tracker.has_work(account_id=ctx.account_id, exclude_inline=True):
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(poll_interval)
+                    poll_interval = min(_WAIT_MAX_POLL_INTERVAL, poll_interval * 2)
                 status = await qm.check_status(account_id=ctx.account_id)
             except Exception as exc:
                 logger.exception("Account wait task-store query failed")
