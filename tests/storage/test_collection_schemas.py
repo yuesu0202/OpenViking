@@ -1350,6 +1350,72 @@ async def test_late_directory_refresh_does_not_restore_deleted_tree(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("uri", "level"),
+    [
+        ("viking://user/u/memories/a", 1),
+        ("viking://user/u/notes/a", 0),
+        ("viking://user/u/skills/a", 0),
+        ("viking://agent/notes/a", 1),
+    ],
+)
+async def test_late_directory_refresh_checks_other_scopes_without_a_lock(
+    tmp_path, monkeypatch, uri, level
+):
+    from tests.utils.watch_fixtures import local_viking_fs
+
+    fs = local_viking_fs(tmp_path)
+    monkeypatch.setattr(getattr(fs_module, "_wrapped", fs_module), "get_viking_fs", lambda: fs)
+    monkeypatch.setattr(
+        "openviking_cli.utils.config.get_openviking_config",
+        lambda: _DummyConfig(_DummyEmbedder()),
+    )
+    ctx = RequestContext(user=UserIdentifier("default", "u"), role=Role.ROOT, bypass_acl=True)
+    name = ".abstract.md" if level == 0 else ".overview.md"
+    await fs.write_file(f"{uri}/{name}", "summary", ctx=ctx)
+    written = []
+
+    async def upsert(data, *, ctx, options):
+        written.append(data["uri"])
+        return data["id"]
+
+    handler = TextEmbeddingHandler(
+        SimpleNamespace(is_closing=False, uses_content_field=False, upsert=upsert)
+    )
+    context = {"uri": uri, "account_id": "default", "owner_user_id": "u"}
+    msg = EmbeddingMsg(
+        message="summary", context_data={**context, "is_leaf": False, "level": level}
+    )
+
+    async def refresh():
+        written.clear()
+        with bind_task_context("task", "default", "u", task_type="semantic_refresh"):
+            return (await handler.on_dequeue({"data": msg.to_json()})).outcome
+
+    # Another operation that holds the directory does not delay the write.
+    monkeypatch.setattr(fs._async_agfs, "pathlock_acquire_exact", AsyncMock(side_effect=OSError))
+    lease = await fs._async_agfs.pathlock_acquire_tree(fs._uri_to_path(uri, ctx=ctx))
+    assert await refresh() is ProcessOutcome.SUCCESS and written == [uri]
+    await fs._async_agfs.pathlock_release(lease)
+
+    stat = fs._async_agfs.stat
+    # Any other error fails the write. Local storage reports all of them as a missing
+    # path, which skips the write until the next refresh.
+    for error, outcome in (
+        (AGFSIoError("path not found on a broken disk"), ProcessOutcome.FAILED),
+        (AGFSNotFoundError("permission denied"), ProcessOutcome.SUCCESS),
+    ):
+        monkeypatch.setattr(fs._async_agfs, "stat", AsyncMock(side_effect=error))
+        assert await refresh() is outcome and not written
+    monkeypatch.setattr(fs._async_agfs, "stat", stat)
+    assert await refresh() is ProcessOutcome.SUCCESS and written == [uri]
+
+    await fs.rm(uri, recursive=True, ctx=ctx)
+    assert await refresh() is ProcessOutcome.SUCCESS and not written
+    assert not await fs.exists(uri, ctx=ctx, bypass_cache=True)
+
+
+@pytest.mark.asyncio
 async def test_embedding_handler_propagates_account_id_on_success(monkeypatch):
     class _DummyVikingDB:
         is_closing = False

@@ -724,6 +724,14 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                 return False
             return True
 
+        if not is_acl_uri(data["uri"]):
+            # Without access rules there is nothing to serialize, so take no lock: a
+            # long-held one would block the index workers. A delete that overlaps the
+            # write can therefore still leave a record.
+            if not await source_exists():
+                return None
+            return await self._vikingdb.upsert(data, ctx=ctx, options=options)
+
         @asynccontextmanager
         async def commit_guard():
             # Locking a deleted path can recreate its parents, so check first.
@@ -1042,7 +1050,6 @@ class TextEmbeddingHandler(DequeueHandlerBase):
                         and task.task_type == "semantic_refresh"
                         and inserted_data.get("is_leaf") is False
                         and uri
-                        and is_acl_uri(uri)
                     ):
                         result = await run_to_completion(
                             lambda: self._upsert_directory_refresh(
